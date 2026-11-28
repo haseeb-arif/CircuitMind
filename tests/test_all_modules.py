@@ -16,6 +16,7 @@ from generate.generate import generate_circuit
 from explain.explain_module import explain_circuit
 from diagnose.diagnose_module import diagnose_circuit
 from export.export_module import export_module
+from hint.hint_module import generate_hint, _hint_with_rules
 
 
 # ── Fixtures ───────────────────────────────────────────────────────────────────
@@ -68,6 +69,18 @@ class TestGenerate:
         for prompt in ["led", "motor", "unknown xyz circuit", "", "ab"]:
             result = generate_circuit(prompt)
             assert isinstance(result, dict)
+
+    def test_half_adder_is_not_a_subtractor(self):
+        from generate.generate import generate_with_rules
+        result = generate_with_rules("make a half adder circuit")
+        assert result["circuit_name"] == "Half Adder Circuit"
+        assert "sum_output" in result["components"]
+        assert "diff_output" not in result["components"]
+
+    def test_half_subtractor_still_matches(self):
+        from generate.generate import generate_with_rules
+        result = generate_with_rules("half subtractor")
+        assert result["circuit_name"] == "Half Subtractor Circuit"
 
 
 # ── Explain ────────────────────────────────────────────────────────────────────
@@ -201,6 +214,30 @@ class TestExport:
         assert "gate_json" in result
         assert "gates" in result["gate_json"]
 
+    def test_half_adder_gate_json_is_spread_out(self):
+        circuit = {
+            "circuit_name": "Half Adder Circuit",
+            "components": ["input_a", "input_b", "xor", "and", "sum_output", "carry_output"],
+            "connections": [
+                "input_a -> xor -> sum_output",
+                "input_b -> xor",
+                "input_a -> and -> carry_output",
+                "input_b -> and",
+            ],
+        }
+        result = export_module(self._json(circuit), export_format="gate_json")
+        gates = result["gate_json"]["gates"]
+        ys = {g["y"] for g in gates}
+        input_xs = {g["x"] for g in gates if g["type"] == "INPUT"}
+        output_xs = {g["x"] for g in gates if g["type"] == "OUTPUT"}
+        assert len(ys) > 1
+        assert len(input_xs) == 1
+        assert len(output_xs) == 1
+        assert max(output_xs) > max(input_xs)
+        labels = {g["label"] for g in gates}
+        assert "SUM" in labels
+        assert "CARRY" in labels
+
     def test_empty_input(self):
         result = export_module("")
         assert result["status"] == "error"
@@ -222,6 +259,77 @@ class TestExport:
         result = export_module(json.dumps(no_name), export_format="spice")
         assert result["status"] == "success"
         assert result["circuit_name"] == "CircuitMind_Generated_Circuit"
+
+
+# ── Hint ───────────────────────────────────────────────────────────────────────
+# generate_hint() prefers the LLM when GROQ_API_KEY is configured (as it is
+# here), so content-specific assertions target the deterministic rule-based
+# fallback (_hint_with_rules) directly rather than depending on environment
+# state or burning real API calls.
+
+class TestHint:
+    def test_generate_hint_always_returns_hint_and_source(self):
+        result = generate_hint({
+            "problem_title": "Half Adder",
+            "inputs": ["A", "B"],
+            "outputs": ["S", "C"],
+            "gates": [],
+            "wires": [],
+        })
+        assert isinstance(result.get("hint"), str) and result["hint"]
+        assert result["source"] in ("llm", "rule-based")
+
+    def test_generate_hint_with_last_result_does_not_crash(self):
+        result = generate_hint({
+            "problem_title": "Half Adder",
+            "inputs": ["A", "B"],
+            "outputs": ["S", "C"],
+            "gates": [{"id": 1, "type": "INPUT", "label": "A"}],
+            "wires": [],
+            "last_result": {"passed": False, "failing_rows": [{"row": 1}]},
+        })
+        assert isinstance(result["hint"], str)
+
+    def test_rules_empty_canvas_prompts_to_start(self):
+        hint_text = _hint_with_rules({
+            "inputs": ["A", "B"],
+            "outputs": ["S", "C"],
+            "gates": [],
+            "wires": [],
+        })
+        assert "INPUT" in hint_text
+
+    def test_rules_missing_io_count_flagged(self):
+        gates = [{"id": 1, "type": "INPUT", "label": "A"}]
+        hint_text = _hint_with_rules({
+            "inputs": ["A", "B"],
+            "outputs": ["S", "C"],
+            "gates": gates,
+            "wires": [],
+        })
+        assert "1 INPUT" in hint_text
+
+    def test_rules_floating_gate_flagged(self):
+        gates = [
+            {"id": 1, "type": "INPUT", "label": "A"},
+            {"id": 2, "type": "INPUT", "label": "B"},
+            {"id": 3, "type": "XOR", "label": "XOR1"},
+            {"id": 4, "type": "OUTPUT", "label": "S"},
+            {"id": 5, "type": "OUTPUT", "label": "C"},
+        ]
+        wires = [
+            {"id": 1, "fromId": 1, "toId": 3, "toIndex": 0},
+            {"id": 2, "fromId": 2, "toId": 3, "toIndex": 1},
+            {"id": 3, "fromId": 3, "toId": 4, "toIndex": 0},
+            # gate 5 (OUTPUT "C") is never wired
+        ]
+        hint_text = _hint_with_rules({
+            "inputs": ["A", "B"],
+            "outputs": ["S", "C"],
+            "gates": gates,
+            "wires": wires,
+        })
+        assert "C" in hint_text
 
 
 # ── Integration ────────────────────────────────────────────────────────────────
